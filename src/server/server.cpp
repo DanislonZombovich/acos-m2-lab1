@@ -76,7 +76,10 @@ void ChatServer::step(int timeout_ms) {
     for (const auto& s : sessions_) {
         pollfd cfd{};
         cfd.fd = s.fd.get();
-        cfd.events = POLLIN;
+        cfd.events = 0;
+        if (!s.eof_received && !s.close_after_flush) {
+            cfd.events |= POLLIN;
+        }
         if (!s.send_buffer.empty()) {
             cfd.events |= POLLOUT;
         }
@@ -114,8 +117,13 @@ void ChatServer::step(int timeout_ms) {
         if ((rev & POLLIN) != 0) {
             handle_client_read(i);
         }
-        if (!sessions_[i].drop_now && (rev & POLLHUP) != 0 && sessions_[i].recv_buffer.empty()) {
-            sessions_[i].drop_now = true;
+        if (!sessions_[i].drop_now && (rev & POLLHUP) != 0) {
+            sessions_[i].eof_received = true;
+            sessions_[i].recv_buffer.clear();
+            sessions_[i].close_after_flush = true;
+            if (sessions_[i].send_buffer.empty()) {
+                sessions_[i].drop_now = true;
+            }
         }
         if (!sessions_[i].drop_now && (rev & POLLOUT) != 0) {
             handle_client_write(i);
@@ -173,33 +181,44 @@ void ChatServer::accept_pending() {
     }
 }
 
+void ChatServer::drain_session_frames(ClientSession& session) {
+    while (!session.drop_now && !session.close_after_flush) {
+        std::string line;
+        bool too_large = false;
+        if (!extract_frame(session.recv_buffer, line, kMaxFrameSize, too_large, session.discarding_oversized)) {
+            if (too_large) {
+                tracer_.transition(session.state, ServerState::ErrorHandling, "frame exceeds 4096 bytes");
+                Response err;
+                err.type = ResponseType::Error;
+                err.code = "FRAME_TOO_LARGE";
+                err.text = "frame exceeds maximum length";
+                queue_response(session, err);
+                tracer_.transition(session.state, ServerState::SendResponse, "send frame size error");
+                try_flush(session);
+                if (!session.drop_now && !session.close_after_flush) {
+                    tracer_.transition(session.state, ServerState::WaitRequest, "ready for next request");
+                }
+                continue;
+            }
+            break;
+        }
+        process_line(session, line);
+    }
+}
+
 void ChatServer::handle_client_read(size_t index) {
     ClientSession& session = sessions_[index];
     char buf[2048];
 
-    while (true) {
+    while (!session.drop_now && !session.close_after_flush && !session.eof_received) {
         ssize_t n = ::recv(session.fd.get(), buf, sizeof(buf), 0);
         if (n > 0) {
             session.recv_buffer.append(buf, static_cast<size_t>(n));
-            if (session.recv_buffer.size() > kMaxFrameSize * 2) {
-                tracer_.transition(session.state, ServerState::ErrorHandling, "receive buffer overflow");
-                Response err;
-                err.type = ResponseType::Error;
-                err.code = "FRAME_TOO_LARGE";
-                err.text = "incoming frame exceeds maximum size";
-                queue_response(session, err);
-                session.close_after_flush = true;
-                tracer_.transition(session.state, ServerState::SendResponse, "send overflow error");
-                try_flush(session);
-                return;
-            }
+            drain_session_frames(session);
             continue;
         }
         if (n == 0) {
-            if (session.recv_buffer.empty()) {
-                session.drop_now = true;
-                return;
-            }
+            session.eof_received = true;
             break;
         }
         if (errno == EINTR) {
@@ -213,27 +232,14 @@ void ChatServer::handle_client_read(size_t index) {
         return;
     }
 
-    while (!session.drop_now && !session.close_after_flush) {
-        std::string line;
-        bool too_large = false;
-        if (!extract_frame(session.recv_buffer, line, kMaxFrameSize, too_large)) {
-            if (too_large) {
-                tracer_.transition(session.state, ServerState::ErrorHandling, "frame exceeds 4096 bytes");
-                Response err;
-                err.type = ResponseType::Error;
-                err.code = "FRAME_TOO_LARGE";
-                err.text = "frame exceeds maximum length";
-                queue_response(session, err);
-                tracer_.transition(session.state, ServerState::SendResponse, "send frame size error");
-                try_flush(session);
-                if (!session.drop_now) {
-                    tracer_.transition(session.state, ServerState::WaitRequest, "ready for next request");
-                }
-                continue;
-            }
-            break;
+    drain_session_frames(session);
+
+    if (session.eof_received && !session.drop_now) {
+        session.recv_buffer.clear();
+        session.close_after_flush = true;
+        if (session.send_buffer.empty()) {
+            session.drop_now = true;
         }
-        process_line(session, line);
     }
 }
 
@@ -242,7 +248,9 @@ void ChatServer::handle_client_write(size_t index) {
     if (session.send_buffer.empty()) {
         return;
     }
-    tracer_.transition(session.state, ServerState::SendResponse, "flush pending outbound data");
+    if (session.state != ServerState::SendResponse) {
+        tracer_.transition(session.state, ServerState::SendResponse, "flush pending outbound data");
+    }
     try_flush(session);
     if (!session.drop_now && !session.close_after_flush && session.send_buffer.empty()) {
         tracer_.transition(session.state, ServerState::WaitRequest, "outbound flushed");

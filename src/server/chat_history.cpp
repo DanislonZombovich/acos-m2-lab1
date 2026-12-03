@@ -1,9 +1,11 @@
 #include "server/chat_history.hpp"
 #include "common/protocol.hpp"
 
+#include <cerrno>
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace chat {
 
@@ -25,9 +27,25 @@ bool ChatHistory::load(std::string& error) {
         return true;
     }
 
+    struct stat st{};
+    if (::stat(storage_path_.c_str(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            error = "history path is a directory: " + storage_path_;
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        error = "cannot access history file: " + storage_path_;
+        return false;
+    }
+
+    errno = 0;
     std::ifstream in(storage_path_);
     if (!in.is_open()) {
-        return true;
+        if (errno == 0 || errno == ENOENT) {
+            return true;
+        }
+        error = "failed to open history file: " + storage_path_;
+        return false;
     }
 
     messages_.clear();
@@ -37,6 +55,9 @@ bool ChatHistory::load(std::string& error) {
     size_t line_no = 0;
     while (std::getline(in, line)) {
         ++line_no;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         if (line.empty()) {
             continue;
         }
@@ -53,7 +74,7 @@ bool ChatHistory::load(std::string& error) {
             size_t idx = 0;
             std::string id_str = line.substr(0, p1);
             id = std::stoull(id_str, &idx, 10);
-            if (idx != id_str.size()) {
+            if (idx != id_str.size() || id == 0) {
                 error = "invalid history id on line " + std::to_string(line_no);
                 return false;
             }
@@ -64,6 +85,10 @@ bool ChatHistory::load(std::string& error) {
 
         std::string ts = line.substr(p1 + 1, p2 - p1 - 1);
         std::string sender = line.substr(p2 + 1, p3 - p2 - 1);
+        if (ts.empty() || ts.find(' ') != std::string::npos || !is_valid_nickname(sender)) {
+            error = "invalid metadata on history line " + std::to_string(line_no);
+            return false;
+        }
         std::string escaped_text = line.substr(p3 + 1);
         std::string decoded_text;
         if (!unescape_field(escaped_text, decoded_text)) {

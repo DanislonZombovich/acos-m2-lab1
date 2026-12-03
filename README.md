@@ -76,26 +76,31 @@ ctest --test-dir build --output-on-failure
 
 ### Этап 1 — Инициализация и базовый слой (Даниил Егоров)
 1. **Коммит 1 (Даниил Егоров):**
-   - Файлы: `.gitignore`, `CMakeLists.txt` (на первом шаге можно временно закомментировать цели `server`/`client`/`test_history`/`test_integration`, либо добавить их сразу после мержа Егора и Максима — проще всего добавить в коммит только `common_lib` + `test_protocol` или сделать отдельные ветки от базового каркаса), `include/common/socket_utils.hpp`, `src/common/socket_utils.cpp`, `include/common/state_machine.hpp`, `src/common/state_machine.cpp`.
+   - Файлы: `.gitignore`, `include/common/socket_utils.hpp`, `src/common/socket_utils.cpp`, `include/common/state_machine.hpp`, `src/common/state_machine.cpp`, и начальный `CMakeLists.txt` (только `cmake_minimum_required`, `project`, стандарт C++17, `Threads`, `-Wall -Wextra -Wpedantic` и цель `common_lib` с `socket_utils.cpp` и `state_machine.cpp`).
    - Сообщение: `feat(common): add CMake setup, POSIX socket utilities and FSM states`
 2. **Коммит 2 (Даниил Егоров):**
-   - Файлы: `include/common/protocol.hpp`, `src/common/protocol.cpp`, `tests/test_protocol.cpp`
+   - Файлы: `include/common/protocol.hpp`, `src/common/protocol.cpp`, `tests/test_protocol.cpp` + добавление `src/common/protocol.cpp` в `common_lib`, `enable_testing()` и цели `test_protocol` (`ProtocolTests`) в `CMakeLists.txt`.
+   - Проверка на этом шаге: `cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure` (проходит `ProtocolTests`).
    - Сообщение: `feat(protocol): implement framed chat/ping protocol and unit tests`
 
 ### Этап 2 — Сервер и история переписки (Егор Глазов)
 3. **Коммит 3 (Егор Глазов):**
-   - Файлы: `include/server/chat_history.hpp`, `src/server/chat_history.cpp`, `tests/test_history.cpp`
+   - Файлы: `include/server/chat_history.hpp`, `src/server/chat_history.cpp`, `tests/test_history.cpp` + добавление `server_lib` (пока только с `src/server/chat_history.cpp`) и цели `test_history` (`HistoryTests`) в `CMakeLists.txt`.
+   - Проверка на этом шаге: `cmake --build build && ctest --test-dir build --output-on-failure` (проходят `ProtocolTests` и `HistoryTests`).
    - Сообщение: `feat(history): implement chat history storage with file persistence and tests`
 4. **Коммит 4 (Егор Глазов):**
-   - Файлы: `include/server/server.hpp`, `src/server/server.cpp`, `src/server/main.cpp` (и подключение `server_lib`, `server`, `test_history` в `CMakeLists.txt`, если не было добавлено на этапе 1)
+   - Файлы: `include/server/server.hpp`, `src/server/server.cpp`, `src/server/main.cpp` + добавление `src/server/server.cpp` в `server_lib` и исполняемой цели `server` в `CMakeLists.txt`.
+   - Проверка на этом шаге: `cmake --build build` (собирается `server` и проходят все текущие тесты).
    - Сообщение: `feat(server): implement poll-based TCP server and state machine`
 
 ### Этап 3 — Клиент и сквозные тесты (Максим Жулин)
 5. **Коммит 5 (Максим Жулин):**
-   - Файлы: `include/client/client.hpp`, `src/client/client.cpp`, `src/client/main.cpp`
+   - Файлы: `include/client/client.hpp`, `src/client/client.cpp`, `src/client/main.cpp` + добавление `client_lib` и исполняемой цели `client` в `CMakeLists.txt`.
+   - Проверка на этом шаге: `cmake --build build` (собираются оба приложения `server` и `client`).
    - Сообщение: `feat(client): implement TCP client state machine, ping mode and interactive chat`
 6. **Коммит 6 (Максим Жулин):**
-   - Файлы: `tests/test_integration.cpp` (и подключение `client_lib`, `client`, `test_integration` в `CMakeLists.txt`, если не было добавлено на этапе 1)
+   - Файлы: `tests/test_integration.cpp` + добавление цели `test_integration` (`IntegrationTests`) в `CMakeLists.txt` (после этого шага `CMakeLists.txt` полностью совпадает с итоговым).
+   - Проверка на этом шаге: `cmake --build build && ctest --test-dir build --output-on-failure` (проходят все 3 набора: `ProtocolTests`, `HistoryTests`, `IntegrationTests`).
    - Сообщение: `test(integration): add end-to-end TCP ping/pong, chat, history and error tests`
 
 ### Этап 4 — Итоговая документация (Даниил Егоров)

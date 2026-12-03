@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -13,6 +14,56 @@
 #include <unistd.h>
 
 namespace chat {
+
+namespace {
+
+bool is_numeric_ipv4_like(const std::string& host) {
+    if (host.empty()) {
+        return false;
+    }
+    for (char c : host) {
+        if ((c < '0' || c > '9') && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool resolve_ipv4_address(const std::string& host, uint16_t port, sockaddr_in& out_addr, std::string& error) {
+    if (host.empty()) {
+        error = "empty IPv4 host";
+        return false;
+    }
+
+    out_addr = sockaddr_in{};
+    out_addr.sin_family = AF_INET;
+    out_addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, host.c_str(), &out_addr.sin_addr) == 1) {
+        return true;
+    }
+
+    if (is_numeric_ipv4_like(host)) {
+        error = "invalid IPv4 address: " + host;
+        return false;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &res);
+    if (rc != 0 || res == nullptr) {
+        error = "failed to resolve host '" + host + "': " + ::gai_strerror(rc);
+        return false;
+    }
+
+    const auto* resolved = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+    out_addr.sin_addr = resolved->sin_addr;
+    ::freeaddrinfo(res);
+    return true;
+}
+
+}
 
 SocketFd::SocketFd(int fd) noexcept : fd_(fd) {}
 
@@ -123,8 +174,7 @@ SocketFd create_tcp_listener(const std::string& host, uint16_t port, int backlog
     if (host.empty() || host == "0.0.0.0") {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else {
-        if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-            error = "invalid bind IPv4 address: " + host;
+        if (!resolve_ipv4_address(host, port, addr, error)) {
             return SocketFd{};
         }
     }
@@ -152,10 +202,7 @@ SocketFd create_tcp_listener(const std::string& host, uint16_t port, int backlog
 
 SocketFd connect_tcp(const std::string& host, uint16_t port, int timeout_ms, std::string& error) {
     sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-        error = "invalid server IPv4 address: " + host;
+    if (!resolve_ipv4_address(host, port, addr, error)) {
         return SocketFd{};
     }
 

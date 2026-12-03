@@ -87,6 +87,33 @@ void test_corrupt_file_rejected() {
     assert(!err.empty());
 
     std::remove(path.c_str());
+
+    chat::ChatHistory dir_hist(10, "/tmp");
+    err.clear();
+    assert(!dir_hist.load(err));
+    assert(!err.empty());
+
+    std::string crlf_path = temp_history_path("crlf");
+    {
+        std::ofstream out(crlf_path, std::ios::binary);
+        out << "1|2026-12-04T00:00:00Z|Daniil|hello\\nworld\r\n";
+    }
+    chat::ChatHistory h_crlf(10, crlf_path);
+    err.clear();
+    assert(h_crlf.load(err));
+    assert(h_crlf.size() == 1);
+    assert(h_crlf.all()[0].text == "hello\nworld");
+    std::remove(crlf_path.c_str());
+
+    std::string bad_sender_path = temp_history_path("badsender");
+    {
+        std::ofstream out(bad_sender_path);
+        out << "1|2026-12-04T00:00:00Z|bad sender|hello\n";
+    }
+    chat::ChatHistory h_bad(10, bad_sender_path);
+    err.clear();
+    assert(!h_bad.load(err));
+    std::remove(bad_sender_path.c_str());
 }
 
 }

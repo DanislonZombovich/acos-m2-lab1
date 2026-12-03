@@ -3,10 +3,12 @@
 #include "common/socket_utils.hpp"
 #include "server/server.hpp"
 
+#include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -301,6 +303,109 @@ void test_connection_refused() {
     }
 }
 
+void test_framing_half_close_and_large_history() {
+    chat::ServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.max_clients = 4;
+    scfg.max_history = 300;
+    scfg.poll_timeout_ms = 10;
+    ScopedServer srv(scfg);
+
+    std::string err;
+
+    {
+        chat::SocketFd half = chat::connect_tcp("127.0.0.1", srv.port(), 2000, err);
+        assert(half.valid());
+        assert(chat::send_all(half.get(), "PING", 1000, err));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    assert(srv.client_count() == 0);
+
+    {
+        chat::SocketFd split_raw = chat::connect_tcp("127.0.0.1", srv.port(), 2000, err);
+        assert(split_raw.valid());
+        assert(chat::send_all(split_raw.get(), "MSG " + std::string(4200, 'a'), 1000, err));
+        std::string line = recv_line_blocking(split_raw.get());
+        assert(line.rfind("ERR FRAME_TOO_LARGE ", 0) == 0);
+
+        assert(chat::send_all(split_raw.get(), "PING leaked_tail\nPING clean\n", 1000, err));
+        line = recv_line_blocking(split_raw.get());
+        assert(line == "PONG clean");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    {
+        chat::SocketFd pipe_raw = chat::connect_tcp("127.0.0.1", srv.port(), 2000, err);
+        assert(pipe_raw.valid());
+        std::string one_msg = "MSG " + std::string(1995, 'x') + "\n";
+        std::string batch;
+        for (int i = 0; i < 6; ++i) {
+            batch += one_msg;
+        }
+        assert(chat::send_all(pipe_raw.get(), batch, 2000, err));
+        for (int i = 0; i < 6; ++i) {
+            std::string line = recv_line_blocking(pipe_raw.get());
+            assert(line.rfind("OK sent id=", 0) == 0);
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    chat::ClientConfig ccfg;
+    ccfg.host = "localhost";
+    ccfg.port = srv.port();
+    ccfg.nickname = "BurstUser";
+    ccfg.timeout_ms = 2000;
+    chat::ChatClient c(ccfg);
+    assert(c.connect_to_server(err));
+
+    for (int i = 0; i < 180; ++i) {
+        uint64_t id = 0;
+        assert(c.send_message("burst message number " + std::to_string(i) + " payload padding", id, err));
+    }
+
+    std::vector<chat::ChatMessageInfo> hist;
+    assert(c.fetch_history(0, false, hist, err));
+    assert(hist.size() == 186);
+
+    {
+        chat::SocketFd shut_raw = chat::connect_tcp("127.0.0.1", srv.port(), 2000, err);
+        assert(shut_raw.valid());
+        assert(chat::send_all(shut_raw.get(), "HISTORY 2\n", 1000, err));
+        ::shutdown(shut_raw.get(), SHUT_WR);
+        std::string b1 = recv_line_blocking(shut_raw.get());
+        std::string b2 = recv_line_blocking(shut_raw.get());
+        std::string b3 = recv_line_blocking(shut_raw.get());
+        std::string b4 = recv_line_blocking(shut_raw.get());
+        assert(b1 == "HIST_BEGIN 2");
+        assert(b2.rfind("HIST_ITEM ", 0) == 0);
+        assert(b3.rfind("HIST_ITEM ", 0) == 0);
+        assert(b4 == "HIST_END");
+    }
+
+    assert(c.quit(err));
+}
+
+void test_stalled_server_timeout() {
+    uint16_t stalled_port = 0;
+    std::string listen_err;
+    chat::SocketFd listener = chat::create_tcp_listener("127.0.0.1", 0, 4, stalled_port, listen_err);
+    assert(listener.valid() && listen_err.empty());
+
+    chat::ClientConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = stalled_port;
+    cfg.timeout_ms = 150;
+    chat::ChatClient client(cfg);
+
+    std::string err;
+    assert(client.connect_to_server(err));
+    std::string reply;
+    assert(!client.ping("probe", reply, err));
+    assert(err.find("timed out") != std::string::npos);
+    assert(client.state() == chat::ClientState::CreateRequest);
+}
+
 }
 
 int main() {
@@ -308,6 +413,8 @@ int main() {
     test_error_paths_and_partial_frames();
     test_persistent_history_across_restart();
     test_connection_refused();
+    test_framing_half_close_and_large_history();
+    test_stalled_server_timeout();
     std::cout << "All integration tests passed.\n";
     return 0;
 }

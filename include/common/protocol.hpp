@@ -8,8 +8,10 @@ namespace chat {
 
 constexpr size_t kMaxFrameSize = 4096;
 constexpr size_t kMaxMessageLength = 2048;
+constexpr size_t kMaxEscapedMessageLength = 3968;
 constexpr size_t kMaxNickLength = 32;
 constexpr size_t kMaxPayloadLength = 1024;
+constexpr size_t kMaxEscapedPayloadLength = 2048;
 
 enum class RequestType {
     Ping,
@@ -61,5 +63,6 @@ bool parse_response(const std::string& raw_line, Response& out, std::string& err
 std::string serialize_response(const Response& resp);
 
 bool extract_frame(std::string& buffer, std::string& out_line, size_t max_frame_size, bool& frame_too_large);
+bool extract_frame(std::string& buffer, std::string& out_line, size_t max_frame_size, bool& frame_too_large, bool& discarding_oversized);
 
 }

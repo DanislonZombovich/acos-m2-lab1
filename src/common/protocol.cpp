@@ -224,7 +224,7 @@ bool parse_request(const std::string& raw_line, Request& out, std::string& error
                 error = "invalid escape sequence in PING payload";
                 return false;
             }
-            if (decoded.size() > kMaxPayloadLength) {
+            if (decoded.size() > kMaxPayloadLength || rest.size() > kMaxEscapedPayloadLength) {
                 error = "PING payload too long";
                 return false;
             }
@@ -259,7 +259,7 @@ bool parse_request(const std::string& raw_line, Request& out, std::string& error
             error = "MSG text cannot be blank";
             return false;
         }
-        if (decoded.size() > kMaxMessageLength) {
+        if (decoded.size() > kMaxMessageLength || escape_field(decoded).size() > kMaxEscapedMessageLength) {
             error = "MSG text exceeds maximum length";
             return false;
         }
@@ -500,11 +500,27 @@ std::string serialize_response(const Response& resp) {
 }
 
 bool extract_frame(std::string& buffer, std::string& out_line, size_t max_frame_size, bool& frame_too_large) {
+    bool discarding = false;
+    return extract_frame(buffer, out_line, max_frame_size, frame_too_large, discarding);
+}
+
+bool extract_frame(std::string& buffer, std::string& out_line, size_t max_frame_size, bool& frame_too_large, bool& discarding_oversized) {
     frame_too_large = false;
+    if (discarding_oversized) {
+        size_t nl = buffer.find('\n');
+        if (nl == std::string::npos) {
+            buffer.clear();
+            return false;
+        }
+        buffer.erase(0, nl + 1);
+        discarding_oversized = false;
+    }
+
     size_t nl = buffer.find('\n');
     if (nl == std::string::npos) {
         if (buffer.size() > max_frame_size) {
             frame_too_large = true;
+            discarding_oversized = true;
             buffer.clear();
         }
         return false;

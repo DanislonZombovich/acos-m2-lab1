@@ -103,6 +103,7 @@ bool ChatClient::connect_to_server(std::string& error) {
 void ChatClient::disconnect() {
     sock_.reset();
     recv_buffer_.clear();
+    discarding_oversized_ = false;
 }
 
 bool ChatClient::is_connected() const noexcept {
@@ -133,7 +134,7 @@ bool ChatClient::wait_and_read_one(int timeout_ms, Response& out_resp, std::stri
     while (true) {
         std::string line;
         bool too_large = false;
-        if (extract_frame(recv_buffer_, line, kMaxFrameSize, too_large)) {
+        if (extract_frame(recv_buffer_, line, kMaxFrameSize, too_large, discarding_oversized_)) {
             if (state_ != ClientState::ReadResponse) {
                 tracer_.transition(state_, ClientState::ReadResponse, "frame extracted");
             }
@@ -175,12 +176,12 @@ bool ChatClient::wait_and_read_one(int timeout_ms, Response& out_resp, std::stri
             return false;
         }
 
-        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+        if ((pfd.revents & POLLNVAL) != 0) {
             error = "socket error while waiting response";
             return false;
         }
 
-        if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             if (state_ == ClientState::WaitResponse) {
                 tracer_.transition(state_, ClientState::ReadResponse, "socket readable");
             }
@@ -189,9 +190,8 @@ bool ChatClient::wait_and_read_one(int timeout_ms, Response& out_resp, std::stri
                 ssize_t n = ::recv(sock_.get(), buf, sizeof(buf), 0);
                 if (n > 0) {
                     recv_buffer_.append(buf, static_cast<size_t>(n));
-                    if (recv_buffer_.size() > kMaxFrameSize * 2) {
-                        error = "receive buffer exceeded maximum size";
-                        return false;
+                    if (recv_buffer_.find('\n') != std::string::npos || recv_buffer_.size() > kMaxFrameSize) {
+                        break;
                     }
                     continue;
                 }
@@ -211,7 +211,7 @@ bool ChatClient::wait_and_read_one(int timeout_ms, Response& out_resp, std::stri
                 error = format_errno("recv", errno);
                 return false;
             }
-            if (extract_frame(recv_buffer_, line, kMaxFrameSize, too_large)) {
+            if (extract_frame(recv_buffer_, line, kMaxFrameSize, too_large, discarding_oversized_)) {
                 if (!parse_response(line, out_resp, error)) {
                     return false;
                 }
@@ -219,6 +219,10 @@ bool ChatClient::wait_and_read_one(int timeout_ms, Response& out_resp, std::stri
             }
             if (too_large) {
                 error = "server sent oversized frame";
+                return false;
+            }
+            if ((pfd.revents & POLLERR) != 0) {
+                error = "socket error while waiting response";
                 return false;
             }
             if (state_ == ClientState::ReadResponse) {
@@ -319,6 +323,31 @@ bool ChatClient::execute_request(const Request& req, std::vector<Response>& out_
             return false;
         }
 
+        bool expected_match = false;
+        switch (req.type) {
+            case RequestType::Ping:
+                expected_match = (resp.type == ResponseType::Pong);
+                break;
+            case RequestType::Nick:
+            case RequestType::Msg:
+                expected_match = (resp.type == ResponseType::Ok);
+                break;
+            case RequestType::Users:
+                expected_match = (resp.type == ResponseType::UsersList);
+                break;
+            case RequestType::Quit:
+                expected_match = (resp.type == ResponseType::Bye);
+                break;
+            case RequestType::History:
+                expected_match = true;
+                break;
+        }
+        if (!expected_match) {
+            handle_error_state("unexpected response type", false);
+            error = "protocol mismatch: unexpected response type";
+            return false;
+        }
+
         out_responses.push_back(resp);
         if (req.type == RequestType::Quit && resp.type == ResponseType::Bye) {
             disconnect();
@@ -367,9 +396,10 @@ bool ChatClient::set_nickname(const std::string& nick, std::string& error) {
 }
 
 bool ChatClient::send_message(const std::string& text, uint64_t& out_id, std::string& error) {
-    if (trim_spaces(text).empty() || text.size() > kMaxMessageLength) {
+    if (trim_spaces(text).empty() || text.size() > kMaxMessageLength ||
+        escape_field(text).size() > kMaxEscapedMessageLength) {
         handle_error_state("invalid message text", false);
-        error = "message must be non-empty and within 2048 bytes";
+        error = "message must be non-empty and within frame limits";
         return false;
     }
     Request req;
@@ -450,7 +480,7 @@ bool ChatClient::drain_buffered_frames(std::vector<ChatMessageInfo>& out_chats, 
     while (true) {
         std::string line;
         bool too_large = false;
-        if (!extract_frame(recv_buffer_, line, kMaxFrameSize, too_large)) {
+        if (!extract_frame(recv_buffer_, line, kMaxFrameSize, too_large, discarding_oversized_)) {
             if (too_large) {
                 error = "server sent oversized frame";
                 return false;
@@ -463,6 +493,9 @@ bool ChatClient::drain_buffered_frames(std::vector<ChatMessageInfo>& out_chats, 
         }
         if (resp.type == ResponseType::Chat) {
             out_chats.push_back(ChatMessageInfo{resp.id, resp.timestamp, resp.sender, resp.text});
+        } else if (resp.type == ResponseType::Error) {
+            error = resp.code + ": " + resp.text;
+            return false;
         }
     }
     return true;
@@ -500,13 +533,13 @@ bool ChatClient::poll_incoming(int timeout_ms, std::vector<ChatMessageInfo>& out
         return true;
     }
 
-    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+    if ((pfd.revents & POLLNVAL) != 0) {
         error = "socket error";
         handle_error_state(error, true);
         return false;
     }
 
-    if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
         tracer_.transition(state_, ClientState::WaitResponse, "incoming event");
         tracer_.transition(state_, ClientState::ReadResponse, "reading incoming data");
         char buf[2048];
@@ -515,8 +548,7 @@ bool ChatClient::poll_incoming(int timeout_ms, std::vector<ChatMessageInfo>& out
             ssize_t n = ::recv(sock_.get(), buf, sizeof(buf), 0);
             if (n > 0) {
                 recv_buffer_.append(buf, static_cast<size_t>(n));
-                if (recv_buffer_.size() > kMaxFrameSize * 2) {
-                    error = "receive buffer overflow";
+                if (!drain_buffered_frames(out_chats, error)) {
                     handle_error_state(error, true);
                     return false;
                 }
@@ -542,6 +574,12 @@ bool ChatClient::poll_incoming(int timeout_ms, std::vector<ChatMessageInfo>& out
             return false;
         }
 
+        if ((pfd.revents & POLLERR) != 0) {
+            error = "socket error";
+            handle_error_state(error, true);
+            return false;
+        }
+
         if (eof) {
             error = "server closed connection";
             handle_error_state(error, true);
@@ -562,8 +600,9 @@ bool ChatClient::parse_user_input(const std::string& line, Request& out_req, boo
     }
 
     if (trimmed[0] != '/') {
-        if (trimmed.size() > kMaxMessageLength) {
-            error = "message exceeds maximum length of 2048 bytes";
+        if (trimmed.size() > kMaxMessageLength ||
+            escape_field(trimmed).size() > kMaxEscapedMessageLength) {
+            error = "message exceeds maximum frame length";
             return false;
         }
         out_req = Request{};
@@ -581,7 +620,8 @@ bool ChatClient::parse_user_input(const std::string& line, Request& out_req, boo
         return true;
     }
     if (cmd == "/ping") {
-        if (rest.size() > kMaxPayloadLength) {
+        if (rest.size() > kMaxPayloadLength ||
+            escape_field(rest).size() > kMaxEscapedPayloadLength) {
             error = "ping payload exceeds maximum length";
             return false;
         }
@@ -631,6 +671,86 @@ bool ChatClient::parse_user_input(const std::string& line, Request& out_req, boo
 
     error = "unknown command: " + cmd + " (type /help)";
     return false;
+}
+
+bool ChatClient::handle_interactive_line(const std::string& line, std::ostream& out, std::ostream& err, bool& should_exit, int& exit_code) {
+    should_exit = false;
+    std::string trimmed = trim_spaces(line);
+    if (trimmed.empty()) {
+        return true;
+    }
+
+    Request req;
+    bool is_help = false;
+    std::string parse_err;
+    if (!parse_user_input(trimmed, req, is_help, parse_err)) {
+        handle_error_state(parse_err, false);
+        err << "Error: " << parse_err << '\n';
+        return true;
+    }
+    if (is_help) {
+        print_chat_help(out);
+        out.flush();
+        return true;
+    }
+
+    std::vector<Response> resps;
+    std::string exec_err;
+    bool ok = execute_request(req, resps, exec_err);
+
+    auto buffered = take_pending_chats();
+    for (const auto& c : buffered) {
+        out << "[" << c.timestamp << "] " << c.sender << ": " << c.text << '\n';
+    }
+
+    if (!ok) {
+        err << "Error: " << exec_err << '\n';
+        out.flush();
+        if (!sock_.valid()) {
+            should_exit = true;
+            exit_code = 1;
+            return false;
+        }
+        return true;
+    }
+
+    for (const auto& r : resps) {
+        switch (r.type) {
+            case ResponseType::Pong:
+                if (r.text.empty()) {
+                    out << "PONG\n";
+                } else {
+                    out << "PONG " << r.text << '\n';
+                }
+                break;
+            case ResponseType::Ok:
+                out << "OK " << r.text << '\n';
+                break;
+            case ResponseType::HistBegin:
+                out << "--- History (" << r.count << " messages) ---\n";
+                break;
+            case ResponseType::HistItem:
+                out << "#" << r.id << " [" << r.timestamp << "] " << r.sender << ": " << r.text << '\n';
+                break;
+            case ResponseType::HistEnd:
+                out << "--- End of History ---\n";
+                break;
+            case ResponseType::UsersList:
+                out << "Users: " << (r.text.empty() ? "(none)" : r.text) << '\n';
+                break;
+            case ResponseType::Bye:
+                out << "Disconnected.\n";
+                out.flush();
+                should_exit = true;
+                exit_code = 0;
+                return false;
+            case ResponseType::Chat:
+            case ResponseType::Error:
+                break;
+        }
+    }
+    out.flush();
+    return true;
 }
 
 int ChatClient::run_interactive(std::ostream& out, std::ostream& err) {
@@ -697,98 +817,20 @@ int ChatClient::run_interactive(std::ostream& out, std::ostream& err) {
             while ((nl = stdin_buf.find('\n')) != std::string::npos) {
                 std::string line = stdin_buf.substr(0, nl);
                 stdin_buf.erase(0, nl + 1);
-
-                std::string trimmed = trim_spaces(line);
-                if (trimmed.empty()) {
-                    continue;
+                bool should_exit = false;
+                int exit_code = 0;
+                if (!handle_interactive_line(line, out, err, should_exit, exit_code) && should_exit) {
+                    return exit_code;
                 }
-
-                Request req;
-                bool is_help = false;
-                std::string parse_err;
-                if (!parse_user_input(trimmed, req, is_help, parse_err)) {
-                    handle_error_state(parse_err, false);
-                    err << "Error: " << parse_err << '\n';
-                    continue;
-                }
-                if (is_help) {
-                    print_chat_help(out);
-                    out.flush();
-                    continue;
-                }
-
-                std::vector<Response> resps;
-                std::string exec_err;
-                if (!execute_request(req, resps, exec_err)) {
-                    err << "Error: " << exec_err << '\n';
-                    if (!sock_.valid()) {
-                        return 1;
-                    }
-                    continue;
-                }
-
-                auto buffered = take_pending_chats();
-                for (const auto& c : buffered) {
-                    out << "[" << c.timestamp << "] " << c.sender << ": " << c.text << '\n';
-                }
-
-                for (const auto& r : resps) {
-                    switch (r.type) {
-                        case ResponseType::Pong:
-                            if (r.text.empty()) {
-                                out << "PONG\n";
-                            } else {
-                                out << "PONG " << r.text << '\n';
-                            }
-                            break;
-                        case ResponseType::Ok:
-                            out << "OK " << r.text << '\n';
-                            break;
-                        case ResponseType::HistBegin:
-                            out << "--- History (" << r.count << " messages) ---\n";
-                            break;
-                        case ResponseType::HistItem:
-                            out << "#" << r.id << " [" << r.timestamp << "] " << r.sender << ": " << r.text << '\n';
-                            break;
-                        case ResponseType::HistEnd:
-                            out << "--- End of History ---\n";
-                            break;
-                        case ResponseType::UsersList:
-                            out << "Users: " << (r.text.empty() ? "(none)" : r.text) << '\n';
-                            break;
-                        case ResponseType::Bye:
-                            out << "Disconnected.\n";
-                            out.flush();
-                            return 0;
-                        case ResponseType::Chat:
-                        case ResponseType::Error:
-                            break;
-                    }
-                }
-                out.flush();
             }
 
             if (stdin_closed && !stdin_buf.empty()) {
-                std::string trimmed = trim_spaces(stdin_buf);
+                std::string tail = stdin_buf;
                 stdin_buf.clear();
-                if (!trimmed.empty()) {
-                    Request req;
-                    bool is_help = false;
-                    std::string parse_err;
-                    if (parse_user_input(trimmed, req, is_help, parse_err)) {
-                        if (is_help) {
-                            print_chat_help(out);
-                        } else {
-                            std::vector<Response> resps;
-                            std::string exec_err;
-                            if (!execute_request(req, resps, exec_err)) {
-                                err << "Error: " << exec_err << '\n';
-                            }
-                        }
-                    } else {
-                        handle_error_state(parse_err, false);
-                        err << "Error: " << parse_err << '\n';
-                    }
+                bool should_exit = false;
+                int exit_code = 0;
+                if (!handle_interactive_line(tail, out, err, should_exit, exit_code) && should_exit) {
+                    return exit_code;
                 }
             }
         }

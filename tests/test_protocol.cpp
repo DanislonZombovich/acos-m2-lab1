@@ -81,6 +81,11 @@ void test_request_roundtrip_and_errors() {
     assert(!chat::parse_request("USERS extra", req, err));
     assert(!chat::parse_request("QUIT extra", req, err));
     assert(!chat::parse_request("MSG " + std::string(chat::kMaxFrameSize + 10, 'a'), req, err));
+    std::string many_escapes;
+    for (int i = 0; i < 2040; ++i) {
+        many_escapes += "\\n";
+    }
+    assert(!chat::parse_request("MSG " + many_escapes, req, err));
 }
 
 void test_response_roundtrip() {
@@ -139,6 +144,25 @@ void test_extract_frame_and_ports() {
     assert(!chat::extract_frame(huge, line, chat::kMaxFrameSize, too_large));
     assert(too_large);
     assert(huge.empty());
+
+    std::string split_buf = std::string(4200, 'x');
+    bool discarding = false;
+    assert(!chat::extract_frame(split_buf, line, chat::kMaxFrameSize, too_large, discarding));
+    assert(too_large);
+    assert(discarding);
+    assert(split_buf.empty());
+
+    split_buf = "more_oversized_tail";
+    assert(!chat::extract_frame(split_buf, line, chat::kMaxFrameSize, too_large, discarding));
+    assert(!too_large);
+    assert(discarding);
+
+    split_buf = "end_of_oversized\nPING clean\n";
+    assert(chat::extract_frame(split_buf, line, chat::kMaxFrameSize, too_large, discarding));
+    assert(!too_large);
+    assert(!discarding);
+    assert(line == "PING clean");
+    assert(split_buf.empty());
 
     uint16_t port = 0;
     assert(chat::parse_port("8080", false, port) && port == 8080);

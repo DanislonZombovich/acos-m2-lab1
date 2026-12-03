@@ -58,10 +58,12 @@ private:
     bool wait_and_read_one(int timeout_ms, Response& out_resp, std::string& error);
     bool drain_buffered_frames(std::vector<ChatMessageInfo>& out_chats, std::string& error);
     void handle_error_state(const std::string& reason, bool fatal_disconnect);
+    bool handle_interactive_line(const std::string& line, std::ostream& out, std::ostream& err, bool& should_exit, int& exit_code);
 
     ClientConfig config_;
     SocketFd sock_;
     std::string recv_buffer_;
+    bool discarding_oversized_{false};
     ClientState state_{ClientState::CreateRequest};
     StateTracer tracer_;
     std::vector<ChatMessageInfo> pending_chats_;

@@ -31,6 +31,8 @@ struct ClientSession {
     std::string recv_buffer;
     std::string send_buffer;
     ServerState state{ServerState::WaitRequest};
+    bool discarding_oversized{false};
+    bool eof_received{false};
     bool close_after_flush{false};
     bool drop_now{false};
 };
@@ -56,6 +58,7 @@ private:
     void accept_pending();
     void handle_client_read(size_t index);
     void handle_client_write(size_t index);
+    void drain_session_frames(ClientSession& session);
     void process_line(ClientSession& session, const std::string& line);
     void handle_valid_request(ClientSession& session, const Request& req);
     void queue_response(ClientSession& session, const Response& resp);
